@@ -1,0 +1,16 @@
+services:
+  alert-console:
+    build: .
+    image: drill-alert-console
+    ports:
+      - "5000:5000"
+    environment:
+      DRILL_DB: /data/drill.db
+      # 生产部署时替换为随机值：
+      # SECRET_KEY: change-me
+    volumes:
+      - drill-data:/data
+    restart: unless-stopped
+
+volumes:
+  drill-data:

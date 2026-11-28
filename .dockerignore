@@ -1,0 +1,7 @@
+.git
+__pycache__/
+*.pyc
+tests/
+data/
+*.db
+.dockerignore

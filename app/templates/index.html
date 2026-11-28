@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>交易入口告警台</title>
+<style>
+  :root { --ok:#15803d; --alert:#b91c1c; --insuf:#b45309; --line:#d4d4d8; }
+  * { box-sizing:border-box; }
+  body { font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif; margin:0; background:#f4f4f5; color:#18181b; }
+  header { background:#18181b; color:#fafafa; padding:12px 20px; }
+  header h1 { margin:0; font-size:18px; }
+  main { padding:16px 20px; max-width:1500px; margin:0 auto; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:16px; }
+  .flash { padding:10px 14px; border-radius:6px; margin-bottom:10px; font-size:14px; }
+  .flash.ok { background:#dcfce7; color:#166534; }
+  .flash.error { background:#fee2e2; color:#991b1b; }
+  .banner { display:flex; gap:32px; flex-wrap:wrap; align-items:center; }
+  .banner .label { color:#71717a; font-size:12px; display:block; }
+  .banner .value { font-size:17px; }
+  .state-ok { color:var(--ok); font-weight:700; }
+  .state-alert { color:var(--alert); font-weight:700; }
+  .insufficient { color:var(--insuf); }
+  form.inline { display:flex; gap:10px; align-items:flex-end; flex-wrap:wrap; }
+  label { font-size:12px; color:#52525b; display:block; margin-bottom:2px; }
+  input { padding:6px 8px; border:1px solid var(--line); border-radius:6px; width:120px; font-size:14px; }
+  button { padding:7px 16px; border:0; border-radius:6px; background:#2563eb; color:#fff; font-size:14px; cursor:pointer; }
+  button:hover { background:#1d4ed8; }
+  button.danger { background:#b91c1c; }
+  button.danger:hover { background:#991b1b; }
+  .forms { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px; }
+  .forms .card { margin-bottom:0; }
+  .forms-wrap { margin-bottom:16px; }
+  .cols { display:grid; grid-template-columns:3fr 2fr; gap:16px; align-items:start; }
+  @media (max-width:1000px) { .cols { grid-template-columns:1fr; } }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { border:1px solid var(--line); padding:5px 8px; text-align:left; white-space:nowrap; }
+  th { background:#fafafa; }
+  tr.alert-row td { background:#fef2f2; }
+  .muted { color:#71717a; font-size:12px; }
+  h2 { font-size:15px; margin:0 0 10px; }
+</style>
+</head>
+<body>
+<header><h1>交易入口告警台 · 演练</h1></header>
+<main>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, msg in messages %}<div class="flash {{ category }}">{{ msg }}</div>{% endfor %}
+{% endwith %}
+
+{% macro win(status, req, fail, rate) -%}
+  {%- if status == 'ok' -%}
+    {{ fail }}/{{ req }} = {{ pct(rate) }}
+  {%- elif status == 'missing' -%}
+    <span class="insufficient">数据不足·缺分钟</span>
+  {%- else -%}
+    <span class="insufficient">数据不足·无请求</span>
+  {%- endif -%}
+{%- endmacro %}
+
+{% if not st['started'] %}
+<div class="card">
+  <h2>开始演练</h2>
+  <form class="inline" method="post" action="{{ url_for('start') }}">
+    <span><label>错误率阈值（0~1 小数，或百分数如 5%）</label>
+      <input name="threshold" required placeholder="0.05"></span>
+    <button type="submit">开始演练</button>
+  </form>
+  <p class="muted">
+    口径：第 T 分钟结算时，5 分钟窗口 = 第 T-4~T 分钟，30 分钟窗口 = 第 T-29~T 分钟；
+    错误率 = 窗口内失败总数 ÷ 请求总数。<br>
+    规则：两窗错误率均超阈值 → 开警；两窗齐全且有请求、任一窗未超 → 恢复；
+    缺分钟或任一窗无请求 → 数据不足，告警状态保持不变。
+  </p>
+</div>
+{% else %}
+
+<div class="card banner">
+  <div><span class="label">当前告警状态</span>
+    <span class="value {{ 'state-alert' if st['alert_state'] == 'ALERT' else 'state-ok' }}">
+      {{ '告警中' if st['alert_state'] == 'ALERT' else '正常' }}</span></div>
+  <div><span class="label">当前分钟</span>
+    <span class="value">{{ '第 %d 分钟' % st['now_minute'] if st['now_minute'] >= 0 else '尚未结算' }}</span></div>
+  <div><span class="label">错误率阈值</span><span class="value">{{ pct(st['threshold']) }}</span></div>
+  <div><span class="label">最新判断</span>
+    <span class="value">
+      {% if latest %}{{ decision_label(latest['decision']) }}（第 {{ latest['minute'] }} 分钟）{% else %}—{% endif %}
+    </span></div>
+</div>
+
+<div class="forms forms-wrap">
+  <div class="card">
+    <h2>录入 / 更正分钟数据</h2>
+    <form class="inline" method="post" action="{{ url_for('metrics') }}">
+      <span><label>分钟</label><input name="minute" type="number" min="0" required></span>
+      <span><label>请求数</label><input name="requests" type="number" min="0" required></span>
+      <span><label>失败数</label><input name="failures" type="number" min="0" required></span>
+      <button type="submit">提交</button>
+    </form>
+    <p class="muted">对已结算分钟：刷新受影响的历史判断，已发通知保留、过往分钟不补发，仅当前告警状态变化时追加一条通知；对未来分钟：先预录，快进结算时生效。</p>
+  </div>
+  <div class="card">
+    <h2>快进时钟</h2>
+    <form class="inline" method="post" action="{{ url_for('advance') }}">
+      <span><label>前进分钟数（1~10000）</label>
+        <input name="steps" type="number" min="1" max="10000" value="1" required></span>
+      <button type="submit">快进</button>
+    </form>
+    <p class="muted">逐分钟结算：每分钟计算一次判断，告警状态每次变化都记一条通知。</p>
+  </div>
+  <div class="card">
+    <h2>更新阈值</h2>
+    <form class="inline" method="post" action="{{ url_for('threshold') }}">
+      <span><label>新阈值</label><input name="threshold" required placeholder="0.05"></span>
+      <button type="submit">更新</button>
+    </form>
+    <p class="muted">更新后重算全部已结算分钟的判断，通知规则同补录/更正。</p>
+  </div>
+  <div class="card">
+    <h2>重置演练</h2>
+    <form class="inline" method="post" action="{{ url_for('reset') }}"
+          onsubmit="return confirm('确定清空全部演练数据？');">
+      <button type="submit" class="danger">重置</button>
+    </form>
+    <p class="muted">清空指标、判断、通知等全部数据，回到未开始状态。</p>
+  </div>
+</div>
+
+<div class="cols">
+  <div class="card">
+    <h2>每分钟判断（最近 {{ judgments|length }} 条）</h2>
+    <table>
+      <tr><th>分钟</th><th>5 分钟窗口（失败/请求=错误率）</th><th>30 分钟窗口</th><th>判断</th><th>告警状态</th></tr>
+      {% for j in judgments %}
+      <tr class="{{ 'alert-row' if j['alert_state'] == 'ALERT' }}">
+        <td>{{ j['minute'] }}</td>
+        <td>{{ win(j['status5'], j['req5'], j['fail5'], j['rate5']) }}</td>
+        <td>{{ win(j['status30'], j['req30'], j['fail30'], j['rate30']) }}</td>
+        <td class="{{ 'insufficient' if j['decision'] == 'INSUFFICIENT' }}">{{ decision_label(j['decision']) }}</td>
+        <td class="{{ 'state-alert' if j['alert_state'] == 'ALERT' else 'state-ok' }}">
+          {{ '告警中' if j['alert_state'] == 'ALERT' else '正常' }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>接警记录</h2>
+      {% if notifications %}
+      <table>
+        <tr><th>#</th><th>分钟</th><th>通知</th><th>来源</th><th>记录时间</th></tr>
+        {% for n in notifications %}
+        <tr>
+          <td>{{ n['id'] }}</td>
+          <td>{{ n['minute'] }}</td>
+          <td class="{{ 'state-alert' if n['new_state'] == 'ALERT' else 'state-ok' }}">
+            {{ '开警' if n['new_state'] == 'ALERT' else '恢复' }}
+            （{{ state_label(n['old_state']) }}→{{ state_label(n['new_state']) }}）</td>
+          <td>{{ cause_label(n['cause']) }}</td>
+          <td class="muted">{{ n['created_at'] }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+      {% else %}<p class="muted">暂无通知。</p>{% endif %}
+    </div>
+
+    <div class="card">
+      <h2>判断变更记录（补录 / 更正 / 调阈值引起）</h2>
+      {% if changes %}
+      <table>
+        <tr><th>#</th><th>分钟</th><th>判断变化</th><th>状态变化</th><th>原因</th></tr>
+        {% for c in changes %}
+        <tr>
+          <td>{{ c['id'] }}</td>
+          <td>{{ c['minute'] }}</td>
+          <td>{{ decision_label(c['old_decision']) }} → {{ decision_label(c['new_decision']) }}</td>
+          <td>{{ state_label(c['old_alert_state']) }} → {{ state_label(c['new_alert_state']) }}</td>
+          <td>{{ cause_label(c['cause']) }}{% if c['detail'] %} · {{ c['detail'] }}{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </table>
+      {% else %}<p class="muted">暂无变更。</p>{% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>最近录入的分钟数据</h2>
+  {% if metrics %}
+  <table>
+    <tr><th>分钟</th><th>请求数</th><th>失败数</th><th>更新时间</th></tr>
+    {% for m in metrics %}
+    <tr><td>{{ m['minute'] }}</td><td>{{ m['requests'] }}</td><td>{{ m['failures'] }}</td>
+        <td class="muted">{{ m['updated_at'] }}</td></tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">暂无数据。</p>{% endif %}
+</div>
+
+{% endif %}
+</main>
+</body>
+</html>
