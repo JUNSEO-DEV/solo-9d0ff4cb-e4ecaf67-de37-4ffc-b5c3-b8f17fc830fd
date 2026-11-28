@@ -87,6 +87,16 @@
     <span class="value">
       {% if latest %}{{ decision_label(latest['decision']) }}（第 {{ latest['minute'] }} 分钟）{% else %}—{% endif %}
     </span></div>
+  <div><span class="label">静默</span>
+    <span class="value">
+      {% if silence %}
+        <span class="{{ 'state-alert' if silence == 'active' else 'insufficient' if silence == 'pending' else 'muted' }}">
+          第 {{ st['silence_start'] }}~{{ st['silence_end'] - 1 }} 分钟 · {{ silence_label(silence) }}</span>
+      {% else %}—{% endif %}
+    </span></div>
+  <div><span class="label">最后通知状态</span>
+    <span class="value {{ 'state-alert' if last_notified == 'ALERT' else 'state-ok' }}">
+      {{ state_label(last_notified) if last_notified else '—' }}</span></div>
 </div>
 
 <div class="forms forms-wrap">
@@ -118,6 +128,22 @@
     <p class="muted">更新后重算全部已结算分钟的判断，通知规则同补录/更正。</p>
   </div>
   <div class="card">
+    <h2>预设静默</h2>
+    <form class="inline" method="post" action="{{ url_for('silence') }}">
+      <span><label>起点（含）</label><input name="start" type="number" min="0" required></span>
+      <span><label>终点（不含）</label><input name="end" type="number" min="0" required></span>
+      <button type="submit">预设</button>
+    </form>
+    <form class="inline" method="post" action="{{ url_for('silence_release') }}"
+          onsubmit="return confirm('按当前状态解除静默并恢复接警？');">
+      <button type="submit" class="danger">提前解除生效中的静默</button>
+    </form>
+    <p class="muted">起止分钟均须尚未结算；区间含起点、不含终点。静默期间暂停新增接警记录，
+      仍逐分钟结算，补录/更正/调阈值仍会重算（当前分钟在区间内时不追加通知）。
+      快进到终点时先结算该分钟，再按当前状态与最后一条通知所报状态核对，不同才补一条；
+      提前解除同理。重复解除不产生通知。</p>
+  </div>
+  <div class="card">
     <h2>重置演练</h2>
     <form class="inline" method="post" action="{{ url_for('reset') }}"
           onsubmit="return confirm('确定清空全部演练数据？');">
@@ -131,7 +157,7 @@
   <div class="card">
     <h2>每分钟判断（最近 {{ judgments|length }} 条）</h2>
     <table>
-      <tr><th>分钟</th><th>5 分钟窗口（失败/请求=错误率）</th><th>30 分钟窗口</th><th>判断</th><th>告警状态</th></tr>
+      <tr><th>分钟</th><th>5 分钟窗口（失败/请求=错误率）</th><th>30 分钟窗口</th><th>判断</th><th>告警状态</th><th>静默</th></tr>
       {% for j in judgments %}
       <tr class="{{ 'alert-row' if j['alert_state'] == 'ALERT' }}">
         <td>{{ j['minute'] }}</td>
@@ -140,6 +166,7 @@
         <td class="{{ 'insufficient' if j['decision'] == 'INSUFFICIENT' }}">{{ decision_label(j['decision']) }}</td>
         <td class="{{ 'state-alert' if j['alert_state'] == 'ALERT' else 'state-ok' }}">
           {{ '告警中' if j['alert_state'] == 'ALERT' else '正常' }}</td>
+        <td class="muted">{{ '静默中' if j['silenced'] else '' }}</td>
       </tr>
       {% endfor %}
     </table>

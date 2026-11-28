@@ -10,7 +10,19 @@ from .logic import DrillError
 
 DECISION_LABELS = {"OK": "正常", "ALERT": "告警", "INSUFFICIENT": "数据不足"}
 STATE_LABELS = {"OK": "正常", "ALERT": "告警中"}
-CAUSE_LABELS = {"settle": "时钟结算", "correction": "补录/更正", "threshold": "阈值调整"}
+CAUSE_LABELS = {
+    "settle": "时钟结算",
+    "correction": "补录/更正",
+    "threshold": "阈值调整",
+    "silence_end": "静默到期",
+    "silence_release": "解除静默",
+}
+SILENCE_LABELS = {
+    "pending": "待生效",
+    "active": "生效中",
+    "released": "已提前解除",
+    "ended": "已到期",
+}
 
 DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "drill.db")
 
@@ -42,6 +54,7 @@ def create_app(db_path=None):
         decision_label=lambda d: DECISION_LABELS.get(d, d),
         state_label=lambda s: STATE_LABELS.get(s, s),
         cause_label=lambda c: CAUSE_LABELS.get(c, c),
+        silence_label=lambda s: SILENCE_LABELS.get(s, s),
     )
 
     # ------------------------------------------------------------ 输入校验
@@ -74,7 +87,8 @@ def create_app(db_path=None):
     def index():
         conn = get_conn()
         st = logic.get_state(conn)
-        ctx = dict(st=st, judgments=[], notifications=[], changes=[], metrics=[], latest=None)
+        ctx = dict(st=st, judgments=[], notifications=[], changes=[], metrics=[], latest=None,
+                   silence=logic.silence_status(st), last_notified=None)
         if st["started"]:
             ctx["judgments"] = conn.execute(
                 "SELECT * FROM judgments ORDER BY minute DESC LIMIT 300"
@@ -89,6 +103,7 @@ def create_app(db_path=None):
                 "SELECT * FROM metrics ORDER BY minute DESC LIMIT 15"
             ).fetchall()
             ctx["latest"] = ctx["judgments"][0] if ctx["judgments"] else None
+            ctx["last_notified"] = logic.last_notified_state(conn)
         return render_template("index.html", **ctx)
 
     # ------------------------------------------------------------ 操作
@@ -150,6 +165,43 @@ def create_app(db_path=None):
             with dbmod.transaction(conn):
                 logic.update_threshold(conn, value)
             flash(f"阈值已更新为 {pct(value)}，全部已结算判断已重算。", "ok")
+        except DrillError as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("index"))
+
+    @app.post("/silence")
+    def silence():
+        conn = get_conn()
+        try:
+            start = parse_int(request.form.get("start"), "静默起点", 0, logic.MAX_MINUTE)
+            end = parse_int(request.form.get("end"), "静默终点", 0, logic.MAX_MINUTE)
+            if end <= start:
+                raise DrillError("静默终点必须大于起点。")
+            with dbmod.transaction(conn):
+                logic.set_silence(conn, start, end)
+            flash(f"静默已预设：第 {start} 分钟起至第 {end} 分钟前（含起点、不含终点）。", "ok")
+        except DrillError as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("index"))
+
+    @app.post("/silence/release")
+    def silence_release():
+        conn = get_conn()
+        try:
+            with dbmod.transaction(conn):
+                status, current, old = logic.release_silence(conn)
+            if status == "released":
+                flash(
+                    f"静默已解除，按当前状态补记一条"
+                    f"{'开警' if current == 'ALERT' else '恢复'}"
+                    f"（{STATE_LABELS.get(old, old)}→{STATE_LABELS.get(current, current)}），"
+                    "接警已恢复。",
+                    "ok",
+                )
+            elif status == "unchanged":
+                flash("静默已解除；当前状态与最后一条通知一致，未新增接警记录。", "ok")
+            else:
+                flash("当前没有生效中的静默（可能已被解除或已到期），未产生通知。", "ok")
         except DrillError as exc:
             flash(str(exc), "error")
         return redirect(url_for("index"))

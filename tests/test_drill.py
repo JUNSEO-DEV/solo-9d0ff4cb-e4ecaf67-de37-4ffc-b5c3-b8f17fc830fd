@@ -1,4 +1,4 @@
-"""告警台自测：开警/恢复/数据不足/补录/更正/快进交错/阈值调整/校验与重置。
+"""告警台自测：开警/恢复/数据不足/补录/更正/快进交错/阈值调整/校验与重置/静默。
 
 运行：python -m pytest tests/ -v
 """
@@ -74,6 +74,23 @@ def put_many(env, minutes, req, fail):
 
 def adv(env, n):
     return env.client.post("/advance", data={"steps": n}, follow_redirects=True)
+
+
+def silence(env, start, end):
+    return env.client.post(
+        "/silence", data={"start": start, "end": end}, follow_redirects=True
+    )
+
+
+def release(env):
+    return env.client.post("/silence/release", follow_redirects=True)
+
+
+def notif_rows(env):
+    return [
+        (n["minute"], n["old_state"], n["new_state"], n["cause"])
+        for n in notifications(env)
+    ]
 
 
 # ---------------------------------------------------------------- 纯逻辑
@@ -313,3 +330,314 @@ def test_reset_clears_everything(env):
     assert st["started"] == 0 and st["now_minute"] == -1 and st["alert_state"] == "OK"
     for table in ("metrics", "judgments", "notifications", "judgment_changes"):
         assert q(env, f"SELECT * FROM {table}") == []
+
+
+# ---------------------------------------------------------------- 静默
+# 基线：0~29 分钟 10/6（0.6）使第 29 分钟开警（通知 A）；30 分钟起 10/0 恢复。
+# 静默 [30, 35)：第 30~34 分钟结算但静默，第 35 分钟（终点，非静默）先结算，
+# 再按“当前状态 vs 最后一条通知（A=告警）核对”，补一条恢复通知。
+
+
+def _open_alert(env):
+    start(env, "0.5")
+    put_many(env, range(0, 30), 10, 6)
+    adv(env, 30)
+    assert notif_rows(env) == [(29, "OK", "ALERT", "settle")]
+
+
+def test_silence_end_during_fast_forward(env):
+    _open_alert(env)
+    put_many(env, range(30, 40), 10, 0)
+    silence(env, 30, 35)
+    assert state(env)["silence_active"] == 1
+    adv(env, 10)
+    # 第 30、31 分钟（静默内）状态已恢复但不发通知；第 35 分钟结算后补 1 条
+    assert notif_rows(env) == [
+        (29, "OK", "ALERT", "settle"),
+        (35, "ALERT", "OK", "silence_end"),
+    ]
+    js = jmap(env)
+    assert all(js[m]["alert_state"] == "OK" for m in range(30, 40))
+    assert [js[m]["silenced"] for m in range(29, 36)] == [0, 1, 1, 1, 1, 1, 0]
+    # 静默已到期，之后继续正常接警
+    st = state(env)
+    assert st["silence_active"] == 0 and st["silence_released"] == 0
+    put_many(env, range(40, 66), 10, 6)
+    adv(env, 26)  # 第 65 分钟 30 分钟窗 36~65 = 156/300=0.52 超阈值 -> 开警
+    assert notif_rows(env)[-1] == (65, "OK", "ALERT", "settle")
+
+
+def test_silence_end_no_notification_when_state_matches_last_notification(env):
+    """静默内先恢复再开警，终点时当前状态 = 最后一条通知，不重复通知。"""
+    _open_alert(env)  # 第 29 分钟开警，最后通知状态 = 告警
+    put_many(env, range(30, 35), 10, 0)    # 静默内先恢复 OK
+    put_many(env, range(35, 41), 10, 10)   # 第 37 分钟起再超阈值 -> 静默内回到告警
+    silence(env, 30, 40)
+    adv(env, 11)  # 结算 30~40，第 40 分钟为静默终点
+    js = jmap(env)
+    assert js[30]["alert_state"] == "OK"
+    assert js[37]["alert_state"] == "ALERT"
+    assert state(env)["alert_state"] == "ALERT"
+    # 终点核对：当前告警 = 最后通知（第 29 分钟开警）-> 不重复通知
+    assert notif_rows(env) == [(29, "OK", "ALERT", "settle")]
+    assert state(env)["silence_active"] == 0
+    # 之后接警恢复：41~45 分钟失败归零，第 43 分钟 5 分钟窗 39~43 降至 0.4
+    # 且 30 分钟窗 14~43 亦未超阈值 -> 正常结算通知
+    put_many(env, range(41, 46), 10, 0)
+    adv(env, 5)
+    assert notif_rows(env)[-1] == (43, "ALERT", "OK", "settle")
+
+
+def test_silence_end_without_prior_notification_counts_as_ok(env):
+    """从未通知时按正常算：静默期内转入告警，终点补一条开警。"""
+    start(env, "0.5")
+    put_many(env, range(0, 31), 10, 6)
+    silence(env, 25, 30)
+    assert state(env)["alert_state"] == "OK"
+    adv(env, 31)  # 结算第 0~30 分钟
+    # 第 29 分钟本应开警，但仍在静默 [25,30) 内 -> 不通知；
+    # 第 30 分钟（终点）结算后按“从未通知=正常”核对，与告警不同 -> 补开警。
+    # （须预录第 30 分钟数据，否则第 30 分钟因缺分钟判数据不足、状态保持正常。）
+    assert notif_rows(env) == [(30, "OK", "ALERT", "silence_end")]
+    assert jmap(env)[29]["silenced"] == 1 and jmap(env)[30]["silenced"] == 0
+
+
+def test_silence_pauses_only_notifications(env):
+    """静默期内：逐分钟判断照常写入，补录/更正/调阈值照常重算，当前分钟静默不追加通知。"""
+    _open_alert(env)
+    put_many(env, range(30, 36), 10, 0)
+    silence(env, 30, 40)
+    adv(env, 5)  # 结算 30~34，全部静默；当前状态已在第 30 分钟恢复但无通知
+    st = state(env)
+    assert st["alert_state"] == "OK" and st["now_minute"] == 34
+    assert notif_rows(env) == [(29, "OK", "ALERT", "settle")]
+    assert all(jmap(env)[m]["silenced"] == 1 for m in range(30, 35))
+    # 更正第 29 分钟不影响当前状态；更正第 34 分钟使其开警 -> 当前状态变化但静默中
+    put(env, 29, 10, 0)
+    assert notif_rows(env) == [(29, "OK", "ALERT", "settle")]
+    put(env, 34, 140, 100)  # 5 分钟窗 30~34 = 100/140≈0.714，30 分钟窗 5~34 = 250/390≈0.641
+    assert state(env)["alert_state"] == "ALERT"
+    assert notif_rows(env) == [(29, "OK", "ALERT", "settle")]  # 静默中不追加
+    assert any(c["minute"] == 29 for c in changes(env))
+    # 调阈值同理：在当前静默分钟内重算，不追加通知
+    env.client.post("/threshold", data={"threshold": "0.9"}, follow_redirects=True)
+    assert state(env)["alert_state"] == "OK"
+    assert notif_rows(env) == [(29, "OK", "ALERT", "settle")]
+
+
+def test_early_release_active_silence(env):
+    _open_alert(env)
+    put_many(env, range(30, 35), 10, 0)
+    silence(env, 30, 40)
+    adv(env, 5)  # 当前第 34 分钟，静默生效中，状态已恢复为 OK
+    assert state(env)["alert_state"] == "OK"
+    r = release(env)
+    assert "补记一条恢复" in r.get_data(as_text=True)
+    assert notif_rows(env) == [
+        (29, "OK", "ALERT", "settle"),
+        (34, "ALERT", "OK", "silence_release"),
+    ]
+    st = state(env)
+    assert st["silence_active"] == 0 and st["silence_released"] == 1
+    # 重复解除：不产生通知
+    r = release(env)
+    assert "没有生效中的静默" in r.get_data(as_text=True)
+    assert len(notifications(env)) == 2
+    # 解除后接警恢复：补录 35~39 分钟 10/10，第 37 分钟两窗重新超阈值 -> 正常通知
+    put_many(env, range(35, 40), 10, 10)
+    adv(env, 5)
+    assert notif_rows(env)[-1] == (37, "OK", "ALERT", "settle")
+
+
+def test_release_when_state_matches_last_notification(env):
+    """解除时当前状态与最后一条通知一致：不记通知，仅恢复接警。"""
+    _open_alert(env)
+    put_many(env, range(30, 35), 10, 0)
+    silence(env, 30, 40)
+    adv(env, 5)
+    # 静默中已恢复但最后通知仍是告警；再把它改回告警，解除时两者一致 -> 不记
+    put(env, 34, 140, 100)  # 5 分钟窗 30~34 = 100/140≈0.714，30 分钟窗第 5~34 分钟也超阈值
+    assert state(env)["alert_state"] == "ALERT"
+    r = release(env)
+    assert "未新增接警记录" in r.get_data(as_text=True)
+    assert notif_rows(env) == [(29, "OK", "ALERT", "settle")]
+
+
+def test_correction_and_release_interleaved(env):
+    """更正与解除交错：解除按解除时的当前状态核对。"""
+    _open_alert(env)
+    put_many(env, range(30, 40), 10, 0)
+    silence(env, 30, 40)
+    adv(env, 5)  # 当前 34；静默中已恢复 OK
+    put(env, 34, 100, 100)  # 5 分钟窗 30~34 = 106/140≈0.757，30 分钟窗 > 0.5
+    # 30 分钟窗 5~34：5~29 为 150/250，30~33 为 0/40，34 为 100/100
+    # = 250/390≈0.641 > 0.5 -> 当前状态转为告警，但静默中不通知
+    assert state(env)["alert_state"] == "ALERT"
+    assert notif_rows(env) == [(29, "OK", "ALERT", "settle")]
+    release(env)
+    # 最后一条通知为 ALERT，解除时当前也是 ALERT -> 不记通知
+    assert len(notifications(env)) == 1
+    # 解除后再更正使当前恢复 -> 正常追加一条
+    put(env, 34, 100, 0)
+    assert state(env)["alert_state"] == "OK"
+    assert notif_rows(env)[-1] == (34, "ALERT", "OK", "correction")
+
+
+def test_silence_validation(env):
+    start(env, "0.5")
+    adv(env, 10)  # 当前第 9 分钟
+    # 起点须尚未结算
+    r = silence(env, 9, 20)
+    assert "静默起点须尚未结算" in r.get_data(as_text=True)
+    # 终点须大于起点
+    r = silence(env, 20, 20)
+    assert "静默终点必须大于起点" in r.get_data(as_text=True)
+    # 负数
+    r = silence(env, -1, 20)
+    assert "静默起点需在 0~" in r.get_data(as_text=True)
+    assert state(env)["silence_start"] is None
+    # 未开始演练不能预设
+    env.client.post("/reset", follow_redirects=True)
+    r = silence(env, 0, 5)
+    assert "演练尚未开始" in r.get_data(as_text=True)
+    # 已有待生效静默时不能重复预设
+    start(env, "0.5")
+    silence(env, 5, 10)
+    r = silence(env, 11, 15)
+    assert "已有一段待生效/生效中的静默" in r.get_data(as_text=True)
+    # 静默生效前不能提前解除
+    r = release(env)
+    assert "尚未生效" in r.get_data(as_text=True)
+
+
+def test_silence_survives_restart(env):
+    """同一 DB 上重新创建应用（模拟重启）后静默设置延续。"""
+    _open_alert(env)
+    put_many(env, range(30, 40), 10, 0)
+    silence(env, 30, 35)
+    app2 = create_app(db_path=env.db)
+    with app2.test_client() as c2:
+        html = c2.get("/").get_data(as_text=True)
+        assert "第 30~34 分钟" in html and "待生效" in html
+        c2.post("/advance", data={"steps": 10}, follow_redirects=True)
+    assert notif_rows(env)[-1] == (35, "ALERT", "OK", "silence_end")
+    st = state(env)
+    assert st["silence_active"] == 0 and st["silence_start"] == 30
+
+
+def test_silence_pending_does_not_affect_minutes_before_start(env):
+    """静默待生效时，起点之前的分钟仍正常结算与通知。"""
+    _open_alert(env)  # 0~29 分钟 0.6，第 29 分钟开警
+    put_many(env, range(30, 40), 10, 0)
+    silence(env, 32, 37)
+    assert state(env)["silence_active"] == 1
+    adv(env, 2)  # 结算 30、31（起点前）：第 30 分钟恢复，正常通知
+    assert notif_rows(env) == [
+        (29, "OK", "ALERT", "settle"),
+        (30, "ALERT", "OK", "settle"),
+    ]
+    assert all(jmap(env)[m]["silenced"] == 0 for m in range(30, 32))
+    adv(env, 5)  # 结算 32~36，静默中
+    assert len(notifications(env)) == 2
+    assert all(jmap(env)[m]["silenced"] == 1 for m in range(32, 37))
+    assert state(env)["silence_active"] == 1
+    adv(env, 1)  # 第 37 分钟（终点）：先结算，状态与最后通知同为正常 -> 不补
+    assert len(notifications(env)) == 2
+    assert state(env)["silence_active"] == 0
+
+
+def test_release_is_atomic(env):
+    """解除静默时若写通知失败，静默状态、告警状态与通知一同回滚。"""
+    _open_alert(env)
+    put_many(env, range(30, 35), 10, 0)
+    silence(env, 30, 40)
+    adv(env, 5)
+    before_state = state(env)
+    before_notifs = notifications(env)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("simulated write failure")
+
+    original = logic._add_notification
+    logic._add_notification = boom
+    try:
+        with pytest.raises(RuntimeError):
+            env.client.post("/silence/release", follow_redirects=True)
+    finally:
+        logic._add_notification = original
+    assert state(env) == before_state
+    assert notifications(env) == before_notifs
+    # 事务回滚后仍可正常解除
+    release(env)
+    assert state(env)["silence_active"] == 0
+
+
+def test_advance_is_atomic_across_silence(env):
+    """快进跨静默终点时若写通知失败，分钟序号、判断、通知全部回滚。"""
+    _open_alert(env)
+    put_many(env, range(30, 40), 10, 0)
+    silence(env, 30, 35)
+    before_state = state(env)
+    before_judgments = judgments(env)
+    before_notifs = notifications(env)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("simulated write failure")
+
+    original = logic._add_notification
+    logic._add_notification = boom
+    try:
+        with pytest.raises(RuntimeError):
+            env.client.post("/advance", data={"steps": 10}, follow_redirects=True)
+    finally:
+        logic._add_notification = original
+    assert state(env) == before_state
+    assert judgments(env) == before_judgments
+    assert notifications(env) == before_notifs
+    # 失败后重试成功
+    adv(env, 10)
+    assert notif_rows(env)[-1] == (35, "ALERT", "OK", "silence_end")
+
+
+def test_schema_migrates_old_database(tmp_path):
+    """旧版库（无静默列）启动时自动补列，且原有数据保留。"""
+    import sqlite3 as _sqlite3
+
+    path = str(tmp_path / "old.db")
+    conn = _sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE state (id INTEGER PRIMARY KEY CHECK (id=1),
+          started INTEGER NOT NULL DEFAULT 0, threshold REAL,
+          now_minute INTEGER NOT NULL DEFAULT -1,
+          alert_state TEXT NOT NULL DEFAULT 'OK');
+        CREATE TABLE judgments (minute INTEGER PRIMARY KEY, status5 TEXT NOT NULL,
+          req5 INTEGER, fail5 INTEGER, rate5 REAL, status30 TEXT NOT NULL,
+          req30 INTEGER, fail30 INTEGER, rate30 REAL,
+          decision TEXT NOT NULL, alert_state TEXT NOT NULL);
+        INSERT INTO state VALUES (1, 1, 0.5, 2, 'ALERT');
+        INSERT INTO judgments VALUES (2,'ok',1,1,1.0,'ok',1,1,1.0,'ALERT','ALERT');
+        """
+    )
+    conn.commit()
+    conn.close()
+    app = create_app(db_path=path)
+    assert app is not None
+    with app.test_client() as client:
+        html = client.get("/").get_data(as_text=True)
+        assert "静默" in html
+    row = q(SimpleNamespace(db=path), "SELECT silence_active FROM state WHERE id=1")[0]
+    assert row["silence_active"] == 0
+    jrow = q(SimpleNamespace(db=path), "SELECT silenced FROM judgments WHERE minute=2")[0]
+    assert jrow["silenced"] == 0
+
+
+def test_reset_clears_silence(env):
+    start(env, "0.5")
+    adv(env, 5)
+    silence(env, 5, 10)
+    assert state(env)["silence_active"] == 1
+    env.client.post("/reset", follow_redirects=True)
+    st = state(env)
+    assert (st["silence_start"], st["silence_end"], st["silence_active"],
+            st["silence_released"]) == (None, None, 0, 0)
